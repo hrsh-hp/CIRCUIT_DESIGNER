@@ -1,0 +1,729 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Railway Ladder Logic Renderer</title>
+    <style>
+        :root {
+            --bg-color: #e0e0e0;
+            --panel-color: #f5f5f5;
+            --border-color: #ccc;
+            --accent-color: #0056b3;
+            --text-color: #333;
+        }
+
+        body {
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            margin: 0;
+            padding: 0;
+            background-color: var(--bg-color);
+            display: flex;
+            flex-direction: column;
+            height: 100vh;
+        }
+
+        header {
+            background-color: #333;
+            color: white;
+            padding: 10px 20px;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+
+        h1 { margin: 0; font-size: 1.2rem; }
+
+        .main-container {
+            display: flex;
+            flex: 1;
+            overflow: hidden;
+        }
+
+        .input-panel {
+            width: 350px;
+            background-color: var(--panel-color);
+            border-right: 1px solid var(--border-color);
+            display: flex;
+            flex-direction: column;
+            padding: 10px;
+            box-shadow: 2px 0 5px rgba(0,0,0,0.1);
+        }
+
+        .input-panel h3 { margin-top: 0; font-size: 0.9rem; color: #555; }
+
+        textarea {
+            flex: 1;
+            width: 100%;
+            resize: none;
+            font-family: 'Consolas', 'Monaco', monospace;
+            font-size: 12px;
+            padding: 8px;
+            border: 1px solid var(--border-color);
+            box-sizing: border-box;
+            white-space: pre;
+            overflow-x: auto;
+        }
+
+        .controls {
+            margin-top: 10px;
+            display: flex;
+            gap: 10px;
+        }
+
+        button {
+            flex: 1;
+            padding: 8px;
+            background-color: var(--accent-color);
+            color: white;
+            border: none;
+            cursor: pointer;
+            font-weight: bold;
+            border-radius: 3px;
+        }
+
+        button:hover { background-color: #004494; }
+        button.secondary { background-color: #666; }
+
+        .canvas-container {
+            flex: 1;
+            overflow: auto;
+            background-color: #fff;
+            position: relative;
+            cursor: grab;
+        }
+
+        .canvas-container:active { cursor: grabbing; }
+
+        canvas {
+            display: block;
+            background-color: #ffffff;
+            /* Grid pattern */
+            background-image: 
+                linear-gradient(#eee 1px, transparent 1px),
+                linear-gradient(90deg, #eee 1px, transparent 1px);
+            background-size: 20px 20px;
+        }
+
+        #error-log {
+            color: #d32f2f;
+            font-size: 12px;
+            margin-top: 5px;
+            min-height: 20px;
+            font-family: monospace;
+        }
+    </style>
+</head>
+<body>
+
+<header>
+    <h1>Railway Logic -> Ladder Diagram</h1>
+    <div style="font-size: 0.8rem; color: #aaa;">Supports Implicit AND, Back Contacts (~), Parallel (+)</div>
+</header>
+
+<div class="main-container">
+    <div class="input-panel">
+        <h3>ASSIGN Statements</h3>
+        <textarea id="input-code" spellcheck="false" placeholder="Paste ASSIGN statements here...">
+ASSIGN (ALL_BLK.C1C3 + PC.C1C3 45GN_BLK.OPSI * ~45GN_UNBLK.OPSI + ~45GN_UNBLK * 45GN_BLK) * CPS.STATUS TO 45GN_BLK;
+ASSIGN (ALL_UNBLK.C1C3 + PC.C1C3* 45GN_UNBLK.OPSI * ~45GN_BLK.OPSI) * SYSINITTMR + ~45GN_BKE.OPSO * 45GN_UNBLK TO 45GN_UNBLK;
+ASSIGN ~45GN_BKE.OPSO * 45GN_UNBLK TO 45GN_EN;
+</textarea>
+        <div id="error-log"></div>
+        <div class="controls">
+            <button onclick="renderLadder()">Update Display</button>
+            <button class="secondary" onclick="exportImage()">Save Image</button>
+        </div>
+    </div>
+    <div class="canvas-container" id="scroll-container">
+        <canvas id="ladderCanvas"></canvas>
+    </div>
+</div>
+
+<script>
+/**
+ * ------------------------------------------------------------------
+ * 1. LEXER / TOKENIZER
+ * ------------------------------------------------------------------
+ */
+const TokenType = {
+    ASSIGN: 'ASSIGN',
+    TO: 'TO',
+    SEMI: 'SEMI',
+    LPAREN: 'LPAREN',
+    RPAREN: 'RPAREN',
+    AND: 'AND',
+    OR: 'OR',
+    NOT: 'NOT',
+    NAME: 'NAME',
+    EOF: 'EOF'
+};
+
+class Token {
+    constructor(type, value, pos) {
+        this.type = type;
+        this.value = value;
+        this.pos = pos;
+    }
+}
+
+class Lexer {
+    constructor(input) {
+        this.input = input;
+        this.pos = 0;
+        this.tokens = [];
+    }
+
+    tokenize() {
+        while (this.pos < this.input.length) {
+            const char = this.input[this.pos];
+
+            if (/\s/.test(char)) {
+                this.pos++;
+                continue;
+            }
+
+            if (char === ';') { this.addToken(TokenType.SEMI, ';'); this.pos++; continue; }
+            if (char === '(') { this.addToken(TokenType.LPAREN, '('); this.pos++; continue; }
+            if (char === ')') { this.addToken(TokenType.RPAREN, ')'); this.pos++; continue; }
+            if (char === '*') { this.addToken(TokenType.AND, '*'); this.pos++; continue; }
+            if (char === '+') { this.addToken(TokenType.OR, '+'); this.pos++; continue; }
+            if (char === '~') { this.addToken(TokenType.NOT, '~'); this.pos++; continue; }
+
+            // Identifiers / Keywords
+            if (/[a-zA-Z0-9_.]/.test(char)) {
+                let start = this.pos;
+                while (this.pos < this.input.length && /[a-zA-Z0-9_.]/.test(this.input[this.pos])) {
+                    this.pos++;
+                }
+                let text = this.input.substring(start, this.pos);
+                if (text.toUpperCase() === 'ASSIGN') this.addToken(TokenType.ASSIGN, text);
+                else if (text.toUpperCase() === 'TO') this.addToken(TokenType.TO, text);
+                else this.addToken(TokenType.NAME, text);
+                continue;
+            }
+
+            throw new Error(`Unknown character '${char}' at position ${this.pos}`);
+        }
+        this.addToken(TokenType.EOF, '');
+        
+        return this.handleImplicitMultiplication(this.tokens);
+    }
+
+    addToken(type, value) {
+        this.tokens.push(new Token(type, value, this.pos));
+    }
+
+    // Insert * tokens where implicit AND is detected
+    handleImplicitMultiplication(tokens) {
+        const newTokens = [];
+        for (let i = 0; i < tokens.length; i++) {
+            newTokens.push(tokens[i]);
+            
+            if (i < tokens.length - 1) {
+                const current = tokens[i];
+                const next = tokens[i+1];
+
+                // Rule: Left is NAME or RPAREN, Right is NAME, LPAREN, or NOT
+                const isLeftValid = (current.type === TokenType.NAME || current.type === TokenType.RPAREN);
+                const isRightValid = (next.type === TokenType.NAME || next.type === TokenType.LPAREN || next.type === TokenType.NOT);
+
+                if (isLeftValid && isRightValid) {
+                    // Insert implicit AND
+                    newTokens.push(new Token(TokenType.AND, '*', current.pos));
+                }
+            }
+        }
+        return newTokens;
+    }
+}
+
+/**
+ * ------------------------------------------------------------------
+ * 2. PARSER (Recursive Descent)
+ * ------------------------------------------------------------------
+ */
+class ASTNode { constructor(type) { this.type = type; } }
+class AssignmentNode extends ASTNode { constructor(expr, output) { super('Assignment'); this.expr = expr; this.output = output; } }
+class ParallelNode extends ASTNode { constructor(branches) { super('Parallel'); this.branches = branches; } }
+class SeriesNode extends ASTNode { constructor(items) { super('Series'); this.items = items; } }
+class ContactNode extends ASTNode { constructor(name, isBack) { super('Contact'); this.name = name; this.isBack = isBack; } }
+
+class Parser {
+    constructor(tokens) {
+        this.tokens = tokens;
+        this.pos = 0;
+    }
+
+    peek() { return this.tokens[this.pos]; }
+    consume() { return this.tokens[this.pos++]; }
+    match(type) {
+        if (this.peek().type === type) {
+            return this.consume();
+        }
+        return null;
+    }
+    expect(type) {
+        const t = this.match(type);
+        if (!t) throw new Error(`Expected ${type} but found ${this.peek().type} at pos ${this.peek().pos}`);
+        return t;
+    }
+
+    parse() {
+        const assignments = [];
+        while (this.peek().type !== TokenType.EOF) {
+            if (this.peek().type === TokenType.ASSIGN) {
+                assignments.push(this.parseAssignment());
+            } else {
+                // Skip garbage or handle error
+                this.consume(); 
+            }
+        }
+        return assignments;
+    }
+
+    parseAssignment() {
+        this.expect(TokenType.ASSIGN);
+        const expr = this.parseExpression();
+        this.expect(TokenType.TO);
+        const output = this.expect(TokenType.NAME).value;
+        this.match(TokenType.SEMI); // Optional semicolon
+        return new AssignmentNode(expr, output);
+    }
+
+    // Expression handles OR (+) -> Parallel
+    parseExpression() {
+        let branches = [this.parseTerm()];
+        while (this.match(TokenType.OR)) {
+            branches.push(this.parseTerm());
+        }
+        if (branches.length === 1) return branches[0];
+        return new ParallelNode(branches);
+    }
+
+    // Term handles AND (*) -> Series
+    parseTerm() {
+        let items = [this.parseFactor()];
+        while (this.match(TokenType.AND)) {
+            items.push(this.parseFactor());
+        }
+        if (items.length === 1) return items[0];
+        return new SeriesNode(items);
+    }
+
+    // Factor handles NOT (~), Parens, and Names
+    parseFactor() {
+        if (this.match(TokenType.NOT)) {
+            const factor = this.parseFactor();
+            // If the factor is a simple contact, mark it as back contact
+            if (factor instanceof ContactNode) {
+                factor.isBack = true;
+                return factor;
+            }
+            // If ~ is applied to a group ( ~(A+B) ), strictly speaking De Morgan's applies,
+            // but for drawing, we might just treat it as a negated block. 
+            // For this specific railway logic, ~ usually applies to single contacts.
+            // We will wrap it in a special case or just return it.
+            // For simplicity in this demo, we assume ~NAME.
+            return factor; 
+        } else if (this.match(TokenType.LPAREN)) {
+            const expr = this.parseExpression();
+            this.expect(TokenType.RPAREN);
+            return expr;
+        } else {
+            const token = this.expect(TokenType.NAME);
+            return new ContactNode(token.value, false);
+        }
+    }
+}
+
+/**
+ * ------------------------------------------------------------------
+ * 3. LAYOUT ENGINE & RENDERER
+ * ------------------------------------------------------------------
+ */
+
+// Configuration constants
+const CFG = {
+    rungPadding: 40,
+    contactWidth: 60,
+    contactHeight: 40,
+    coilWidth: 60,
+    hSpacing: 30, // Space between series items
+    vSpacing: 20, // Space between parallel branches
+    textHeight: 12,
+    railPadding: 40,
+    junctionRadius: 3
+};
+
+class Renderer {
+    constructor(canvasId) {
+        this.canvas = document.getElementById(canvasId);
+        this.ctx = this.canvas.getContext('2d');
+        this.currentY = CFG.rungPadding;
+    }
+
+    // Main entry point
+    render(assignments) {
+        // 1. Measure everything first to determine canvas size
+        let totalHeight = CFG.rungPadding;
+        let maxWidth = 0;
+
+        const layouts = assignments.map(node => {
+            const dims = this.measure(node.expr);
+            // Rung height is determined by the expression height
+            const rungHeight = Math.max(dims.height, CFG.contactHeight + CFG.textHeight * 2);
+            
+            const layout = {
+                node: node,
+                dims: dims,
+                y: totalHeight,
+                height: rungHeight
+            };
+            
+            totalHeight += rungHeight + CFG.rungPadding;
+            // Width = Left Rail + Expr + Wire to Coil + Coil + Right Rail
+            const w = CFG.railPadding + dims.width + 100 + CFG.coilWidth + CFG.railPadding;
+            if (w > maxWidth) maxWidth = w;
+            
+            return layout;
+        });
+
+        // Resize canvas
+        this.canvas.width = Math.max(maxWidth, 800);
+        this.canvas.height = Math.max(totalHeight, 400);
+        
+        // Clear
+        this.ctx.fillStyle = '#ffffff';
+        this.ctx.fillRect(0, 0, this.canvas.width, this.canvas.height);
+        
+        // Draw Rails
+        this.ctx.strokeStyle = '#000';
+        this.ctx.lineWidth = 2;
+        this.ctx.beginPath();
+        // Left Rail
+        this.ctx.moveTo(CFG.railPadding, 10);
+        this.ctx.lineTo(CFG.railPadding, totalHeight - 10);
+        // Right Rail
+        this.ctx.moveTo(this.canvas.width - CFG.railPadding, 10);
+        this.ctx.lineTo(this.canvas.width - CFG.railPadding, totalHeight - 10);
+        this.ctx.stroke();
+
+        // Draw Rungs
+        layouts.forEach(layout => {
+            this.drawRung(layout);
+        });
+    }
+
+    // Recursive measurement
+    measure(node) {
+        if (node instanceof ContactNode) {
+            // Calculate width based on text length
+            this.ctx.font = '12px monospace';
+            const textMetrics = this.ctx.measureText(node.name);
+            const w = Math.max(CFG.contactWidth, textMetrics.width + 10);
+            return { width: w, height: CFG.contactHeight + 20, centerY: (CFG.contactHeight + 20)/2 };
+        }
+        else if (node instanceof SeriesNode) {
+            let w = 0;
+            let h = 0;
+            node.items.forEach((item, i) => {
+                const d = this.measure(item);
+                w += d.width;
+                if (i < node.items.length - 1) w += CFG.hSpacing;
+                if (d.height > h) h = d.height;
+            });
+            return { width: w, height: h, centerY: h/2 };
+        }
+        else if (node instanceof ParallelNode) {
+            let w = 0;
+            let h = 0;
+            const branchDims = [];
+            
+            node.branches.forEach((branch, i) => {
+                const d = this.measure(branch);
+                branchDims.push(d);
+                if (d.width > w) w = d.width;
+                h += d.height;
+                if (i < node.branches.length - 1) h += CFG.vSpacing;
+            });
+            
+            // Add space for the fork/join lines
+            w += 40; // 20px left fork, 20px right join
+            
+            return { width: w, height: h, centerY: h/2, branchDims: branchDims };
+        }
+        return { width: 0, height: 0, centerY: 0 };
+    }
+
+    drawRung(layout) {
+        const startX = CFG.railPadding;
+        const startY = layout.y + (layout.height / 2); // Center of the rung vertically
+        
+        // The expression might be shorter than the rung height (if parallel branches exist elsewhere)
+        // We need to align the expression's "center line" with the rung's center line.
+        // Actually, simpler: The measure function returns a centerY relative to the top of the block.
+        // We want to draw the block such that its centerY aligns with startY.
+        
+        const exprY = startY - layout.dims.centerY;
+        
+        // Draw wire from rail to start of expression
+        this.ctx.beginPath();
+        this.ctx.moveTo(startX, startY);
+        this.ctx.lineTo(startX + 20, startY);
+        this.ctx.stroke();
+
+        // Draw Expression
+        const endX = this.drawNode(layout.node.expr, startX + 20, exprY, layout.dims);
+
+        // Draw Coil
+        const coilX = this.canvas.width - CFG.railPadding - CFG.coilWidth;
+        
+        // Wire from expression end to coil
+        this.ctx.beginPath();
+        this.ctx.moveTo(endX, startY);
+        this.ctx.lineTo(coilX, startY);
+        this.ctx.stroke();
+
+        // Draw Coil Symbol
+        this.drawCoil(coilX, startY, layout.node.output);
+
+        // Wire from coil to right rail
+        this.ctx.beginPath();
+        this.ctx.moveTo(coilX + CFG.coilWidth, startY);
+        this.ctx.lineTo(this.canvas.width - CFG.railPadding, startY);
+        this.ctx.stroke();
+    }
+
+    drawNode(node, x, y, dims) {
+        const centerY = y + dims.centerY;
+
+        if (node instanceof ContactNode) {
+            this.drawContact(x, centerY, dims.width, node.name, node.isBack);
+            return x + dims.width;
+        }
+        else if (node instanceof SeriesNode) {
+            let currX = x;
+            node.items.forEach((item, i) => {
+                const itemDims = this.measure(item);
+                // Center item vertically relative to the series block
+                const itemY = centerY - itemDims.centerY;
+                
+                // Draw connecting wire if needed
+                if (i > 0) {
+                    this.ctx.beginPath();
+                    this.ctx.moveTo(currX, centerY);
+                    this.ctx.lineTo(currX + CFG.hSpacing, centerY);
+                    this.ctx.stroke();
+                    currX += CFG.hSpacing;
+                }
+                
+                const endX = this.drawNode(item, currX, itemY - itemDims.centerY + itemDims.centerY /*adjust y*/, itemDims);
+                currX = endX;
+            });
+            return currX;
+        }
+        else if (node instanceof ParallelNode) {
+            const forkX = x + 20;
+            const joinX = x + dims.width - 20;
+            let currY = y;
+
+            // Draw main incoming wire split
+            this.ctx.beginPath();
+            this.ctx.moveTo(x, centerY);
+            this.ctx.lineTo(forkX, centerY);
+            this.ctx.stroke();
+
+            // Draw vertical bar for split
+            // Find top and bottom branch centers
+            const firstBranchCenterY = y + dims.branchDims[0].centerY;
+            const lastBranchCenterY = y + dims.height - dims.branchDims[dims.branchDims.length-1].centerY; // Approx logic, need exact accumulation
+
+            // Recalculate exact Y positions for branches
+            let accumY = y;
+            const branchCenters = [];
+            
+            node.branches.forEach((branch, i) => {
+                const bDim = dims.branchDims[i];
+                const bCenterY = accumY + bDim.centerY;
+                branchCenters.push(bCenterY);
+                
+                // Draw horizontal segment from fork to branch start
+                this.ctx.beginPath();
+                this.ctx.moveTo(forkX, bCenterY);
+                this.ctx.lineTo(forkX + 10, bCenterY); // small gap
+                this.ctx.stroke();
+
+                // Draw the branch content
+                // We need to center the content horizontally in the available parallel width
+                // Available width for content = dims.width - 40 (fork/join)
+                // But standard ladder usually left-aligns or stretches. Let's left align.
+                const contentEndX = this.drawNode(branch, forkX + 10, accumY, bDim);
+
+                // Draw wire from content end to join line
+                this.ctx.beginPath();
+                this.ctx.moveTo(contentEndX, bCenterY);
+                this.ctx.lineTo(joinX, bCenterY);
+                this.ctx.stroke();
+
+                accumY += bDim.height + CFG.vSpacing;
+            });
+
+            // Draw Vertical Lines (Fork and Join)
+            this.ctx.beginPath();
+            this.ctx.moveTo(forkX, branchCenters[0]);
+            this.ctx.lineTo(forkX, branchCenters[branchCenters.length-1]);
+            
+            this.ctx.moveTo(joinX, branchCenters[0]);
+            this.ctx.lineTo(joinX, branchCenters[branchCenters.length-1]);
+            this.ctx.stroke();
+
+            // Draw Junction Dots
+            this.drawJunction(forkX, centerY);
+            this.drawJunction(joinX, centerY);
+            branchCenters.forEach(by => {
+                this.drawJunction(forkX, by);
+                this.drawJunction(joinX, by);
+            });
+
+            // Draw outgoing wire
+            this.ctx.beginPath();
+            this.ctx.moveTo(joinX, centerY);
+            this.ctx.lineTo(x + dims.width, centerY);
+            this.ctx.stroke();
+
+            return x + dims.width;
+        }
+        return x;
+    }
+
+    drawContact(x, centerY, width, label, isBack) {
+        const ctx = this.ctx;
+        const halfW = 10; // Half width of the symbol
+        const symbolH = 20; // Height of bars
+        const cx = x + width / 2;
+
+        ctx.strokeStyle = '#000';
+        ctx.lineWidth = 2;
+
+        // Wire entering
+        ctx.beginPath();
+        ctx.moveTo(x, centerY);
+        ctx.lineTo(cx - halfW, centerY);
+        ctx.stroke();
+
+        // Left Bar
+        ctx.beginPath();
+        ctx.moveTo(cx - halfW, centerY - symbolH/2);
+        ctx.lineTo(cx - halfW, centerY + symbolH/2);
+        ctx.stroke();
+
+        // Right Bar
+        ctx.beginPath();
+        ctx.moveTo(cx + halfW, centerY - symbolH/2);
+        ctx.lineTo(cx + halfW, centerY + symbolH/2);
+        ctx.stroke();
+
+        // Wire exiting
+        ctx.beginPath();
+        ctx.moveTo(cx + halfW, centerY);
+        ctx.lineTo(x + width, centerY);
+        ctx.stroke();
+
+        // Back Contact Slash
+        if (isBack) {
+            ctx.beginPath();
+            ctx.moveTo(cx - halfW - 3, centerY + symbolH/2);
+            ctx.lineTo(cx + halfW + 3, centerY - symbolH/2);
+            ctx.stroke();
+        }
+
+        // Label
+        ctx.fillStyle = '#000';
+        ctx.font = '11px monospace';
+        ctx.textAlign = 'center';
+        ctx.fillText(label, cx, centerY - symbolH/2 - 5);
+    }
+
+    drawCoil(x, centerY, label) {
+        const ctx = this.ctx;
+        const w = CFG.coilWidth;
+        const h = 30;
+        
+        ctx.strokeStyle = '#000';
+        ctx.lineWidth = 2;
+
+        // Left Arc (
+        ctx.beginPath();
+        ctx.arc(x + 15, centerY, 15, 0.7 * Math.PI, 1.3 * Math.PI);
+        ctx.stroke();
+
+        // Right Arc )
+        ctx.beginPath();
+        ctx.arc(x + w - 15, centerY, 15, 1.7 * Math.PI, 0.3 * Math.PI);
+        ctx.stroke();
+
+        // Label
+        ctx.fillStyle = '#000';
+        ctx.font = 'bold 12px monospace';
+        ctx.textAlign = 'center';
+        ctx.fillText(label, x + w/2, centerY - 20);
+    }
+
+    drawJunction(x, y) {
+        this.ctx.fillStyle = '#000';
+        this.ctx.beginPath();
+        this.ctx.arc(x, y, CFG.junctionRadius, 0, Math.PI * 2);
+        this.ctx.fill();
+    }
+}
+
+/**
+ * ------------------------------------------------------------------
+ * 4. UI GLUE CODE
+ * ------------------------------------------------------------------
+ */
+const renderer = new Renderer('ladderCanvas');
+
+function renderLadder() {
+    const input = document.getElementById('input-code').value;
+    const errorLog = document.getElementById('error-log');
+    errorLog.textContent = '';
+
+    try {
+        // 1. Tokenize
+        const lexer = new Lexer(input);
+        const tokens = lexer.tokenize();
+
+        // 2. Parse
+        const parser = new Parser(tokens);
+        const ast = parser.parse();
+
+        if (ast.length === 0) {
+            errorLog.textContent = "No valid assignments found.";
+            return;
+        }
+
+        // 3. Render
+        renderer.render(ast);
+
+    } catch (e) {
+        console.error(e);
+        errorLog.textContent = "Error: " + e.message;
+    }
+}
+
+function exportImage() {
+    const canvas = document.getElementById('ladderCanvas');
+    const link = document.createElement('a');
+    link.download = 'ladder_logic.png';
+    link.href = canvas.toDataURL();
+    link.click();
+}
+
+// Initial Render
+window.onload = renderLadder;
+
+</script>
+</body>
+</html>
